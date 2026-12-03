@@ -269,16 +269,20 @@ export class SyncEngine {
   }
 
   /**
-   * Keeps the password-protected key copy on Drive in line with the setting. Only a device whose key data
-   * changed (new key or new password) replaces an existing copy, so an older device cannot put back a copy
-   * that opens with an old password.
+   * Acts on the key backup only after a change made on this device: a new key, a new password, or the
+   * setting switched on (create or replace) or off (trash). Devices that did not change anything leave
+   * the backup alone, so they cannot fight over it or put back a copy that opens with an old password.
    */
   private async syncKeyBackup(rootId: string, existing?: DriveFile): Promise<void> {
-    if (!this.settings.keyBackupOnDrive || !this.settings.keyData) {
-      if (existing && !this.settings.keyBackupOnDrive) await this.drive.trashFile(existing.id);
+    if (!this.settings.keyBackupOnDrive) {
+      if (this.settings.keyBackupTrashPending) {
+        if (existing) await this.drive.trashFile(existing.id);
+        this.settings.keyBackupTrashPending = false;
+        this.unsaved++;
+      }
       return;
     }
-    if (existing && !this.settings.keyBackupPending) return;
+    if (!this.settings.keyData || !this.settings.keyBackupPending) return;
     const content = JSON.stringify({
       format: KEY_BACKUP_FORMAT, version: 1, keyId: this.crypto.getKeyId(), keyData: this.settings.keyData,
     }, null, 2);
@@ -451,19 +455,11 @@ export class SyncEngine {
       }
     }
 
+    const deletedRemotely = new Set(actions.filter(a => a.type === 'delete-remote').map(a => a.path));
     for (const extra of tree.extras) {
-      // Hashes known before this sync changes anything: an extra equal to one of them needs no copy.
-      const known: string[] = [];
+      // When this sync deletes the path on purpose, an extra equal to the deleted version needs no copy.
       const record = records[extra.path];
-      if (record) known.push(record.contentHash);
-      const file = local.get(extra.path);
-      if (file) {
-        try {
-          known.push(await this.hashFile(file));
-        } catch {
-          // Compared again when the duplicate is resolved.
-        }
-      }
+      const known = deletedRemotely.has(extra.path) && record ? [record.contentHash] : [];
       actions.push({ type: 'duplicate', path: extra.path, remote: extra.file, primary: extra.primary, known });
     }
     return actions;
@@ -619,11 +615,13 @@ export class SyncEngine {
     }
     const content = await this.decryptContent(await this.drive.downloadFile(extra.id), path);
     const hash = await this.crypto.hashContent(content);
+    // Only content that still exists after this sync counts as kept: the file on disk now, and the
+    // recorded version when the record already points at the copy every device keeps.
     const hashes = new Set(known);
     const local = this.vault.getFileByPath(path);
     if (local) hashes.add(await this.crypto.hashContent(await this.vault.readBinary(local)));
     const record = this.settings.syncState[path];
-    if (record) hashes.add(record.contentHash);
+    if (record && record.driveFileId === primary.id) hashes.add(record.contentHash);
     if (!hashes.has(hash)) {
       const copy = await this.writeConflictCopy(path, content);
       this.stats.conflicts++;

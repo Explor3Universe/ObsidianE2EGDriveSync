@@ -10,7 +10,7 @@ import {
 
 type SecretKind = 'refresh' | 'device';
 
-const BINDING_KEY = 'encrypted-gdrive-sync-binding';
+const DEVICE_ID_KEY = 'encrypted-gdrive-sync-device-id';
 const DEVICE_WRAP_KEY = 'encrypted-gdrive-sync-device-wrap';
 
 export default class E2EGDriveSyncPlugin extends Plugin {
@@ -29,6 +29,8 @@ export default class E2EGDriveSyncPlugin extends Plugin {
   private autoSyncIntervalId: number | null = null;
   private lastAutoError = '';
   private unloaded = false;
+  private deviceId = '';
+  private stateFile = '';
 
   async onload() {
     await this.loadSettings();
@@ -123,14 +125,25 @@ export default class E2EGDriveSyncPlugin extends Plugin {
 
     const raw = (loaded && typeof loaded === 'object' ? loaded : {}) as Record<string, unknown>;
     this.settings = sanitizeSettings(raw);
+    this.deviceId = this.loadDeviceId();
+    this.stateFile = normalizePath(`${dir}/sync-state-${this.deviceId}.json`);
+
     let changed = false;
-    if (!this.settings.secretId) {
-      this.settings.secretId = randomId();
+    const state = await this.readState();
+    if (state) {
+      this.settings.syncState = state.syncState;
+      this.settings.syncRootId = state.syncRootId;
+    } else if (typeof raw.settingsVersion !== 'number' && raw.syncState && typeof raw.syncState === 'object') {
+      // Upgrade from 1.2.x: its history lived in data.json and belongs to the folder configured then.
+      this.settings.syncRootId = this.settings.driveFolderId;
       changed = true;
+    } else {
+      // No history of this device for this vault (new device, copied vault, or data.json shared with
+      // another device): start empty, so the first sync only compares files and deletes nothing.
+      this.settings.syncState = {};
+      this.settings.syncRootId = '';
     }
     if (typeof raw.settingsVersion !== 'number' || raw.settingsVersion < SETTINGS_VERSION) {
-      // Records written by 1.2.x belong to the folder configured then.
-      if (typeof raw.syncRootId !== 'string') this.settings.syncRootId = this.settings.driveFolderId;
       this.settings.settingsVersion = SETTINGS_VERSION;
       changed = true;
     }
@@ -143,47 +156,50 @@ export default class E2EGDriveSyncPlugin extends Plugin {
       this.settings.keyBackupOnDrive = false;
       changed = true;
     }
-    changed = this.checkBinding() || changed;
     if (changed) await this.saveSettings();
   }
 
   /**
-   * data.json lives inside the vault, so it can arrive by copying a vault or by a tool that syncs the
-   * config folder between devices. Its sync history then describes other files, and acting on it could
-   * trash files that were simply never copied here. A binding kept in this vault's localStorage on this
-   * device tells the two cases apart.
+   * A random ID for this vault on this device, kept in the vault's localStorage (outside data.json).
+   * It names this device's sync history file and its secrets, so devices sharing data.json, or a copied
+   * vault, never use another device's history or tokens.
    */
-  private checkBinding(): boolean {
-    let local: unknown = null;
+  private loadDeviceId(): string {
+    const stored: unknown = this.app.loadLocalStorage(DEVICE_ID_KEY);
+    if (typeof stored === 'string' && /^[0-9a-f]{16}$/.test(stored)) return stored;
+    const id = randomId();
+    this.app.saveLocalStorage(DEVICE_ID_KEY, id);
+    if (this.app.loadLocalStorage(DEVICE_ID_KEY) !== id) {
+      console.warn('Encrypted Google Drive Sync: could not save the device ID; sync history will not persist');
+    }
+    return id;
+  }
+
+  private async readState(): Promise<{ syncRootId: string; syncState: PluginSettings['syncState'] } | null> {
     try {
-      local = this.app.loadLocalStorage(BINDING_KEY);
-    } catch {
-      return false;
+      if (!await this.app.vault.adapter.exists(this.stateFile)) return null;
+      const parsed = JSON.parse(await this.app.vault.adapter.read(this.stateFile)) as Record<string, unknown>;
+      const clean = sanitizeSettings({ syncRootId: parsed.syncRootId, syncState: parsed.syncState });
+      return { syncRootId: clean.syncRootId, syncState: clean.syncState };
+    } catch (e) {
+      // A damaged history is dropped: an empty one only makes the next sync compare files.
+      console.error('Encrypted Google Drive Sync: could not read the sync history', e);
+      return null;
     }
-    if (this.settings.bindingId && local === this.settings.bindingId) return false;
-    if (this.settings.bindingId) {
-      // Copied from another vault or device: start a fresh history.
-      this.settings.syncState = {};
-      this.settings.syncRootId = '';
-      new Notice('Encrypted Google Drive Sync: these settings came from another vault or device. ' +
-        'The sync history was reset, so the next sync only compares files and deletes nothing.', 15000);
-    }
-    // No binding yet (first start, or upgrade from 1.2.x): adopt the existing history.
-    this.settings.bindingId = randomId();
-    this.app.saveLocalStorage(BINDING_KEY, this.settings.bindingId);
-    return true;
   }
 
   async saveSettings() {
     if (this.unloaded || this.settingsBroken) return;
-    await this.saveData(this.settings);
+    const { syncState, syncRootId, ...shared } = this.settings;
+    await this.saveData(shared);
+    await this.app.vault.adapter.write(this.stateFile, JSON.stringify({ version: 1, syncRootId, syncState }));
     this.syncEngine?.updateSettings(this.settings);
     this.driveClient?.updateSettings(this.settings);
     if (!this.syncEngine?.isSyncing()) this.updateStatusBar();
   }
 
   private secretName(kind: SecretKind): string {
-    return `egds-${this.settings.secretId}-${kind}`;
+    return `egds-${this.deviceId}-${kind}`;
   }
 
   private getSecret(kind: SecretKind): string {
@@ -446,9 +462,10 @@ export function sanitizeSettings(raw: Record<string, unknown>): PluginSettings {
   const bool = (key: keyof PluginSettings) => {
     if (typeof raw[key] === 'boolean') (settings as unknown as Record<string, unknown>)[key] = raw[key];
   };
-  for (const key of ['encryptionPassword', 'secretId', 'bindingId', 'googleClientId', 'googleClientSecret', 'googleRefreshToken',
+  for (const key of ['encryptionPassword', 'googleClientId', 'googleClientSecret', 'googleRefreshToken',
     'googleAccountId', 'googleAccountEmail', 'driveFolderId', 'syncRootId'] as const) str(key);
-  for (const key of ['encryptNames', 'keyBackupOnDrive', 'keyBackupPending', 'syncDeletions', 'autoSync'] as const) bool(key);
+  for (const key of ['encryptNames', 'keyBackupOnDrive', 'keyBackupPending', 'keyBackupTrashPending', 'syncDeletions',
+    'autoSync'] as const) bool(key);
 
   if (typeof raw.settingsVersion === 'number') settings.settingsVersion = raw.settingsVersion;
   if (typeof raw.driveFolderName === 'string' && raw.driveFolderName.trim()) {

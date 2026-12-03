@@ -93,6 +93,23 @@ test('connection, folder and exclusions cannot change during a sync, and errors 
   assert.match(Notice.shown[0], /current sync/);
 });
 
+test('switching the key backup on or off is what schedules creating or trashing it', async () => {
+  const f = fixture();
+  f.plugin.settings.keyBackupOnDrive = false;
+  await f.tab.applyControl('keyBackupOnDrive', true);
+  assert.deepEqual([f.plugin.settings.keyBackupPending, f.plugin.settings.keyBackupTrashPending], [true, false]);
+  await f.tab.applyControl('keyBackupOnDrive', false);
+  assert.deepEqual([f.plugin.settings.keyBackupPending, f.plugin.settings.keyBackupTrashPending], [false, true]);
+});
+
+test('the Sync now button starts a sync directly', () => {
+  const f = fixture();
+  let runs = 0;
+  f.plugin.runSync = async () => { runs++; };
+  flatten(f.tab.getSettingDefinitions()).find(item => item.name === 'Sync now').action();
+  assert.equal(runs, 1);
+});
+
 test('exclude patterns round-trip between the text area and the stored list', async () => {
   const f = fixture();
   await f.tab.applyControl('excludePatterns', ' *.tmp \n\n private/ ');

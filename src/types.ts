@@ -47,13 +47,6 @@ export interface PluginSettings {
   /** Legacy plaintext password from 1.0.x–1.2.x. Migrated to a device key and cleared on load. */
   encryptionPassword: string;
   keyData: KeyFileData | null;
-  /** Random ID that keeps this vault's entries in the app-wide secret storage apart from other vaults. */
-  secretId: string;
-  /**
-   * Also kept in this vault's localStorage on this device. A mismatch means data.json was copied from
-   * another vault or device, so its sync history does not describe the files here.
-   */
-  bindingId: string;
   googleClientId: string;
   googleClientSecret: string;
   /** Legacy location of the refresh token. Migrated to secret storage and cleared on load. */
@@ -62,12 +55,17 @@ export interface PluginSettings {
   googleAccountEmail: string;
   driveFolderId: string;
   driveFolderName: string;
-  /** The Drive folder that syncState describes. A different folder starts with an empty state. */
+  /**
+   * The Drive folder that syncState describes; a different folder starts with an empty state.
+   * Both live in this device's own sync-state file, not in data.json.
+   */
   syncRootId: string;
   encryptNames: boolean;
   keyBackupOnDrive: boolean;
-  /** The local key data changed (new key or new password) and the Drive backup must be replaced. */
+  /** Create or replace the key backup at the next sync: set by a new key, a new password, or turning the backup on. */
   keyBackupPending: boolean;
+  /** Move the key backup to the Drive trash at the next sync: set only by turning the backup off. */
+  keyBackupTrashPending: boolean;
   syncDeletions: boolean;
   autoSync: boolean;
   syncIntervalMinutes: number;
@@ -81,8 +79,6 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   settingsVersion: SETTINGS_VERSION,
   encryptionPassword: '',
   keyData: null,
-  secretId: '',
-  bindingId: '',
   googleClientId: '',
   googleClientSecret: '',
   googleRefreshToken: '',
@@ -94,6 +90,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   encryptNames: false,
   keyBackupOnDrive: true,
   keyBackupPending: false,
+  keyBackupTrashPending: false,
   syncDeletions: true,
   autoSync: false,
   syncIntervalMinutes: 30,

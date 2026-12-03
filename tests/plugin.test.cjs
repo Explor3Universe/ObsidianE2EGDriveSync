@@ -2,13 +2,22 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { load } = require('./harness.cjs');
 
-const plugin = load('main');
-const Plugin = plugin.default;
+const Plugin = load('main').default;
 
-function fakeApp(storage = new Map(), secrets = new Map()) {
+/** One device: its own localStorage and secret storage. Files can be shared between devices. */
+function fakeDevice(files = new Map()) {
+  const storage = new Map();
+  const secrets = new Map();
   return {
-    storage, secrets,
-    vault: { configDir: '.obsidian', adapter: { exists: async () => true } },
+    storage, secrets, files,
+    vault: {
+      configDir: '.obsidian',
+      adapter: {
+        exists: async (path) => files.has(path),
+        read: async (path) => files.get(path),
+        write: async (path, text) => { files.set(path, text); },
+      },
+    },
     loadLocalStorage: (key) => storage.get(key) ?? null,
     saveLocalStorage: (key, value) => { if (value === null) storage.delete(key); else storage.set(key, value); },
     secretStorage: {
@@ -18,58 +27,86 @@ function fakeApp(storage = new Map(), secrets = new Map()) {
   };
 }
 
-async function start(data, app) {
+const DATA = '.obsidian/plugins/encrypted-gdrive-sync/data.json';
+
+async function start(app) {
   const p = new Plugin();
   p.app = app;
   p.manifest = { id: 'encrypted-gdrive-sync', dir: '.obsidian/plugins/encrypted-gdrive-sync' };
-  p.saved = null;
-  p.loadData = async () => data;
-  p.saveData = async (value) => { p.saved = structuredClone(value); };
+  p.loadData = async () => (app.files.has(DATA) ? JSON.parse(app.files.get(DATA)) : null);
+  p.saveData = async (value) => { app.files.set(DATA, JSON.stringify(value)); };
   await p.loadSettings();
   return p;
 }
 
-const legacy = () => ({
+const legacy = () => JSON.stringify({
   keyData: { version: 1 }, encryptionPassword: 'pw', googleRefreshToken: 'refresh-1', googleAccessToken: 'a',
   driveFolderId: 'folder1', folderCache: { x: 'y' },
   syncState: { 'n.md': { driveFileId: 'd', contentHash: 'h', remoteChecksum: 'c' } },
 });
 
-test('upgrading from 1.2.x keeps the sync history, moves the token and opts out of the key backup', async () => {
-  const app = fakeApp();
-  const p = await start(legacy(), app);
+test('upgrading from 1.2.x keeps the history in a device file, moves the token, and leaves the key backup off', async () => {
+  const app = fakeDevice(new Map([[DATA, legacy()]]));
+  const p = await start(app);
   assert.equal(p.settings.syncRootId, 'folder1');
   assert.deepEqual(Object.keys(p.settings.syncState), ['n.md']);
-  assert.equal(p.settings.googleRefreshToken, '');
-  assert.equal([...app.secrets.values()][0], 'refresh-1');
   assert.equal(p.settings.keyBackupOnDrive, false);
-  assert.ok(p.settings.bindingId);
-  assert.equal(app.storage.get('encrypted-gdrive-sync-binding'), p.settings.bindingId);
-  assert.ok(!JSON.stringify(p.saved).includes('refresh-1'));
+  assert.equal([...app.secrets.values()][0], 'refresh-1');
+
+  const data = app.files.get(DATA);
+  assert.ok(!data.includes('refresh-1') && !data.includes('syncState') && !data.includes('folderCache'));
+  const stateFile = [...app.files.keys()].find(k => /sync-state-[0-9a-f]{16}\.json$/.test(k));
+  assert.ok(stateFile);
+  assert.deepEqual(Object.keys(JSON.parse(app.files.get(stateFile)).syncState), ['n.md']);
+
+  const again = await start(app);
+  assert.deepEqual(Object.keys(again.settings.syncState), ['n.md'], 'a restart keeps the history');
+  assert.equal(again.driveClient, undefined);
 });
 
 test('a fresh install keeps the key backup on', async () => {
-  const p = await start(null, { ...fakeApp(), vault: { configDir: '.obsidian', adapter: { exists: async () => false } } });
+  const p = await start(fakeDevice());
   assert.equal(p.settings.keyBackupOnDrive, true);
   assert.equal(p.settingsBroken, false);
 });
 
-test('settings copied from another vault or device start a fresh sync history', async () => {
-  const first = fakeApp();
-  const p = await start(legacy(), first);
-  const copied = structuredClone(p.saved);
-  const elsewhere = await start(copied, fakeApp());
-  assert.deepEqual(elsewhere.settings.syncState, {});
-  assert.equal(elsewhere.settings.syncRootId, '');
-  assert.notEqual(elsewhere.settings.bindingId, copied.bindingId);
+test('devices sharing data.json keep separate histories and never reset each other', async () => {
+  const shared = new Map([[DATA, legacy()]]);
+  const one = fakeDevice(shared);
+  const p1 = await start(one);
+  p1.settings.syncState['only-on-one.md'] = { driveFileId: 'x', contentHash: 'h', remoteChecksum: 'c' };
+  await p1.saveSettings();
 
-  const again = await start(structuredClone(p.saved), first);
-  assert.deepEqual(Object.keys(again.settings.syncState), ['n.md'], 'the same vault on the same device keeps its history');
+  const two = fakeDevice(shared);
+  const p2 = await start(two);
+  assert.deepEqual(p2.settings.syncState, {}, 'another device starts with its own empty history');
+  p2.settings.syncState['only-on-two.md'] = { driveFileId: 'y', contentHash: 'h', remoteChecksum: 'c' };
+  await p2.saveSettings();
+
+  for (let i = 0; i < 3; i++) {
+    assert.ok('only-on-one.md' in (await start(one)).settings.syncState);
+    assert.ok('only-on-two.md' in (await start(two)).settings.syncState);
+  }
+});
+
+test('a copied vault starts with an empty history and without the original secrets', async () => {
+  const original = fakeDevice(new Map([[DATA, legacy()]]));
+  await start(original);
+  const copy = fakeDevice(new Map(original.files));
+  const p = await start(copy);
+  assert.deepEqual(p.settings.syncState, {});
+  assert.equal(copy.secrets.size, 0);
 });
 
 test('an unreadable settings file is never overwritten', async () => {
-  const p = await start(undefined, fakeApp());
+  const app = fakeDevice(new Map([[DATA, 'not json']]));
+  const p = new Plugin();
+  p.app = app;
+  p.manifest = { id: 'encrypted-gdrive-sync', dir: '.obsidian/plugins/encrypted-gdrive-sync' };
+  p.loadData = async () => undefined;
+  p.saveData = async () => { throw new Error('must not save'); };
+  await p.loadSettings();
   assert.equal(p.settingsBroken, true);
   await p.saveSettings();
-  assert.equal(p.saved, null);
+  assert.equal(app.files.get(DATA), 'not json');
 });

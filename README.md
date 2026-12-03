@@ -116,7 +116,7 @@ Devices with older versions must not sync the encrypted folder: they cannot read
 - Turn off **Sync deletions** to stop propagating deletions and renames, as in versions before 1.3.0. Extra duplicate copies on Drive are still moved to the Drive trash after their content is kept.
 - A deletion is always recoverable from the Drive trash for 30 days, even if Obsidian is set to delete files permanently on the other devices.
 - Before every upload the plugin checks that the file on Drive has not changed since the scan, so a concurrent edit from another device becomes a conflict copy instead of being overwritten.
-- Each device keeps its own sync history. If the plugin's `data.json` arrives from another vault or device (a copied vault, or a tool that syncs the settings folder), the plugin notices, resets that history and only compares files on the next sync, so nothing is deleted by mistake.
+- Each device keeps its own sync history in the plugin folder (`sync-state-<id>.json`), apart from `data.json`. Sharing the plugin settings between devices is therefore safe, and a copied vault starts with an empty history: its first sync only compares files and deletes nothing. A copied or moved vault, or a reinstalled Obsidian, counts as a new device, so connect Google Drive and unlock again there.
 - Exclude patterns: `*.ext` matches an extension in any letter case; `folder/` matches a folder of that name at any depth; `a/b/` matches from the vault root; any other text matches paths that contain it. Excluded files are never deleted on either side.
 
 ## Security
@@ -124,7 +124,7 @@ Devices with older versions must not sync the encrypted folder: they cannot read
 - Encryption uses the **Web Crypto API** (`crypto.subtle`), not a custom cipher implementation.
 - **AES-256-GCM** detects modified or truncated files. With name encryption, each file's content is also bound to its path, so Drive cannot swap files between names. A rollback of a file to an older version of itself is not detected.
 - The master key is wrapped with a key derived from your password. The raw master key is never written to disk.
-- **Remember on this device** does not store your password. It wraps the master key with a random device key kept in Obsidian's secret storage, outside the vault. Plugin data copied to another place cannot unlock without it.
+- **Remember on this device** does not store your password. It wraps the master key with a random device key kept in Obsidian's secret storage, outside the vault. A copy of the vault or of its settings cannot unlock with it.
 - The Google refresh token is kept in Obsidian's secret storage as well.
 - The key backup on Drive is protected only by your password and PBKDF2, so its strength depends on the password. Use a long, unique password, or turn the backup off and keep your own copy of `keyData`. Turning it off moves the backup to the Drive trash; Drive may keep earlier revisions of the file for a while.
 - Only the device where you created the key or changed the password updates the key backup. Other devices keep unlocking with their own copy until you restore the key from Google Drive there.

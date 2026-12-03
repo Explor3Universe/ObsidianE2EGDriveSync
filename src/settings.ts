@@ -173,7 +173,12 @@ export class E2EGDriveSyncSettingTab extends PluginSettingTab {
               'Its strength depends on your password. Turning this off moves the backup to the Drive trash at the next sync.',
             control: { type: 'toggle', key: 'keyBackupOnDrive', disabled: locked },
           },
-          this.actionSetting('Sync now', () => this.plugin.runSync(), undefined, () => !unlocked() || !connected()),
+          {
+            // Not through runAction: a sync must not wait on the settings tab's own busy state.
+            name: 'Sync now',
+            action: () => { void this.plugin.runSync(); },
+            disabled: () => this.busy || syncing() || !unlocked() || !connected(),
+          },
           this.actionSetting('Reset sync state', async () => {
             const ok = await confirmAction(this.app, 'Reset sync state?',
               'The next sync compares every file with Google Drive again. Identical files are kept as they are; ' +
@@ -258,9 +263,16 @@ export class E2EGDriveSyncSettingTab extends PluginSettingTab {
         settings.driveFolderId = '';
         break;
       }
+      case 'keyBackupOnDrive':
+        if (typeof value !== 'boolean') throw new Error('Invalid value');
+        if (settings.keyBackupOnDrive === value) return;
+        settings.keyBackupOnDrive = value;
+        // Only an explicit switch on this device creates or trashes the backup at the next sync.
+        settings.keyBackupPending = value;
+        settings.keyBackupTrashPending = !value;
+        break;
       case 'autoSync':
       case 'syncDeletions':
-      case 'keyBackupOnDrive':
         if (typeof value !== 'boolean') throw new Error('Invalid value');
         settings[key] = value;
         break;

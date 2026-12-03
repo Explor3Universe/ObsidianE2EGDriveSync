@@ -19,7 +19,8 @@ async function sharedCrypto() {
 async function device(drive, files = {}, overrides = {}, options = {}) {
   const { crypto, keyData } = options.key ?? await sharedCrypto();
   const vault = new FakeVault(files, options.vault);
-  const settings = { ...structuredClone(DEFAULT_SETTINGS), driveFolderName: 'Vault', keyData, ...overrides };
+  // Like a fresh install right after "Create encryption key": the key backup is due.
+  const settings = { ...structuredClone(DEFAULT_SETTINGS), driveFolderName: 'Vault', keyData, keyBackupPending: true, ...overrides };
   const state = { saves: 0 };
   const engine = new SyncEngine(vault, crypto, drive.client(), settings, {
     saveSettings: async () => { state.saves++; },
@@ -502,8 +503,10 @@ test('turning the key backup off moves it to the Drive trash', async () => {
   await a.sync();
   assert.ok(drive.children(root(drive).id).some(i => i.name === KEY_BACKUP_NAME));
   a.settings.keyBackupOnDrive = false;
+  a.settings.keyBackupTrashPending = true;
   await a.sync();
   assert.ok(!drive.children(root(drive).id).some(i => i.name === KEY_BACKUP_NAME));
+  assert.equal(a.settings.keyBackupTrashPending, false);
 });
 
 test('removing an exclusion does not delete the files that were excluded', async () => {
@@ -554,4 +557,38 @@ test('changing the name mode during a sync does not mix plain and encrypted name
   await a.sync();
   const names = [...drive.items.values()].filter(i => i.name !== 'Vault' && i.name !== KEY_BACKUP_NAME).map(i => i.name);
   assert.ok(names.every(n => /^[A-Za-z0-9_-]+$/.test(n)), names.join(', '));
+});
+
+test('two devices creating the same file with different text keep both versions, whichever syncs first', async () => {
+  for (const firstToResolve of ['A', 'B']) {
+    const drive = new FakeDrive();
+    const a = await device(drive, { 'meeting.md': 'notes from A' });
+    await a.sync();
+    const b = await device(drive, { 'meeting.md': 'notes from B' });
+    // B created its file at the same moment: Drive holds both copies, B tracks its own (newer) one.
+    const blob = await b.crypto.encrypt(new TextEncoder().encode('notes from B').buffer);
+    const id = drive.add({ name: 'meeting.md.enc', parent: root(drive).id, bytes: Buffer.from(blob) });
+    const hash = require('node:crypto').createHash('sha256').update('notes from B').digest('hex');
+    b.settings.syncRootId = root(drive).id;
+    b.settings.syncState['meeting.md'] = { driveFileId: id, contentHash: hash, remoteChecksum: drive.items.get(id).md5Checksum };
+
+    const order = firstToResolve === 'A' ? [a, b, a, b] : [b, a, b, a];
+    for (const dev of order) await dev.sync();
+    const texts = [a, b].flatMap(dev => [...dev.vault.files.values()].map(f => f.data.toString()));
+    assert.ok(texts.includes('notes from A'), `${firstToResolve} first: A's text kept`);
+    assert.ok(texts.includes('notes from B'), `${firstToResolve} first: B's text kept`);
+  }
+});
+
+test('devices with different key backup settings do not fight over the backup', async () => {
+  const drive = new FakeDrive();
+  const fresh = await device(drive, { 'n.md': 'x' }, { keyBackupOnDrive: true, keyBackupPending: true });
+  const upgraded = await device(drive, {}, { keyBackupOnDrive: false });
+  for (let i = 0; i < 3; i++) {
+    await fresh.sync();
+    await upgraded.sync();
+  }
+  const backups = [...drive.items.values()].filter(i => i.name === KEY_BACKUP_NAME);
+  assert.equal(backups.length, 1);
+  assert.equal(backups[0].trashed, false);
 });
