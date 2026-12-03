@@ -68,7 +68,7 @@ export class CryptoService {
         wrappingKey, base64ToBytes(keyData.masterKey.data), base64ToBytes(keyData.masterKey.iv)
       );
     } catch {
-      this.lock();
+      // A failed attempt leaves an already unlocked key as it was.
       throw new Error('Wrong password or damaged key data');
     }
   }
@@ -121,7 +121,6 @@ export class CryptoService {
       );
       await this.loadFromWrapped(deviceKey, base64ToBytes(wrap.data), base64ToBytes(wrap.iv));
     } catch {
-      this.lock();
       throw new Error('The key remembered on this device no longer matches');
     }
   }

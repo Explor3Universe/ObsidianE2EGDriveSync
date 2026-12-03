@@ -36,7 +36,7 @@ const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const FOLDER_MIME = 'application/vnd.google-apps.folder';
-const FILE_FIELDS = 'id,name,mimeType,modifiedTime,md5Checksum,size,trashed,appProperties';
+const FILE_FIELDS = 'id,name,mimeType,modifiedTime,createdTime,md5Checksum,size,trashed,appProperties';
 const MAX_RETRIES = 5;
 const AUTH_TIMEOUT_MS = 300000;
 
@@ -162,13 +162,14 @@ export class GoogleDriveClient {
               return;
             }
             if (!tokens.refresh_token) throw new Error('Google did not return a refresh token; try connecting again');
-            this.accessToken = tokens.access_token;
-            this.tokenExpiry = Date.now() + tokens.expires_in * 1000;
-            const account = await this.fetchAccount();
+            const account = await this.fetchAccount(tokens.access_token);
             if (finished) {
               reply(409, this.authPage('Authorization was cancelled in Obsidian.', false));
               return;
             }
+            // Only a completed authorization replaces the tokens of the current account.
+            this.accessToken = tokens.access_token;
+            this.tokenExpiry = Date.now() + tokens.expires_in * 1000;
             this.tokens.setRefreshToken(tokens.refresh_token);
             reply(200, this.authPage('Authorization successful! You can close this tab.', true));
             finish(null, account);
@@ -255,11 +256,15 @@ export class GoogleDriveClient {
     return readToken(response.json);
   }
 
-  private async fetchAccount(): Promise<DriveAccount> {
-    const response = await this.request({
+  private async fetchAccount(accessToken: string): Promise<DriveAccount> {
+    const response = await requestUrl({
       url: `${DRIVE_API}/about?fields=${encodeURIComponent('user(permissionId,emailAddress)')}`,
-      idempotent: true,
+      headers: { Authorization: `Bearer ${accessToken}` },
+      throw: false,
     });
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(`Could not read the Google account (status ${response.status})`);
+    }
     const user = (response.json as { user?: { permissionId?: unknown; emailAddress?: unknown } } | null)?.user;
     if (!user || typeof user.permissionId !== 'string') throw new Error('Invalid Google account response');
     return { id: user.permissionId, email: typeof user.emailAddress === 'string' ? user.emailAddress : '' };
@@ -391,7 +396,8 @@ export class GoogleDriveClient {
     let q = `name = '${escapedName}' and trashed = false and '${parentId}' in parents`;
     if (folder === true) q += ` and mimeType = '${FOLDER_MIME}'`;
     if (folder === false) q += ` and mimeType != '${FOLDER_MIME}'`;
-    return this.list(q);
+    // Drive may match names regardless of letter case; only an exact match counts.
+    return (await this.list(q)).filter(file => file.name === name);
   }
 
   async findOrCreateFolder(name: string, parentId = 'root'): Promise<string> {
@@ -567,6 +573,7 @@ function readDriveFile(value: unknown): DriveFile {
     name: data.name,
     mimeType: typeof data.mimeType === 'string' ? data.mimeType : 'application/octet-stream',
     modifiedTime: typeof data.modifiedTime === 'string' ? data.modifiedTime : undefined,
+    createdTime: typeof data.createdTime === 'string' ? data.createdTime : undefined,
     md5Checksum: typeof data.md5Checksum === 'string' ? data.md5Checksum : undefined,
     size: typeof data.size === 'string' ? data.size : undefined,
     trashed: data.trashed === true,

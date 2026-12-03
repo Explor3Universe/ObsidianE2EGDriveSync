@@ -4,12 +4,14 @@ import { DriveAccount, GoogleDriveClient } from './gdrive';
 import { E2EGDriveSyncSettingTab } from './settings';
 import { errorMessage, KeyMismatchError, SyncAbortedError, SyncEngine, SyncStats } from './sync';
 import {
-  DEFAULT_SETTINGS, FileSyncRecord, KeyFileData, MAX_SYNC_INTERVAL, MIN_SYNC_INTERVAL, PluginSettings, SETTINGS_VERSION,
+  DEFAULT_SETTINGS, DeviceWrap, FileSyncRecord, KeyFileData, MAX_SYNC_INTERVAL, MIN_SYNC_INTERVAL, NAME_SUFFIX, PluginSettings,
+  SETTINGS_VERSION,
 } from './types';
 
 type SecretKind = 'refresh' | 'device';
 
-const NAME_SUFFIX = ' (encrypted names)';
+const BINDING_KEY = 'encrypted-gdrive-sync-binding';
+const DEVICE_WRAP_KEY = 'encrypted-gdrive-sync-device-wrap';
 
 export default class E2EGDriveSyncPlugin extends Plugin {
   settings: PluginSettings = structuredClone(DEFAULT_SETTINGS);
@@ -45,6 +47,8 @@ export default class E2EGDriveSyncPlugin extends Plugin {
 
     this.syncEngine = new SyncEngine(this.app.vault, this.cryptoService, this.driveClient, this.settings, {
       saveSettings: () => this.saveSettings(),
+      // Follows Obsidian's "Deleted files" option. The copy the other device trashed on Drive stays
+      // recoverable in the Drive trash for 30 days either way.
       trashLocal: (file) => this.app.fileManager.trashFile(file),
       progress: (message) => this.progressNotice?.setMessage(`Drive sync: ${message}`),
     });
@@ -134,7 +138,40 @@ export default class E2EGDriveSyncPlugin extends Plugin {
       this.settings.googleRefreshToken = '';
       changed = true;
     }
+    if (typeof raw.keyBackupOnDrive !== 'boolean' && this.settings.keyData) {
+      // Users upgrading with an existing key opt in themselves: the backup is only as strong as the password.
+      this.settings.keyBackupOnDrive = false;
+      changed = true;
+    }
+    changed = this.checkBinding() || changed;
     if (changed) await this.saveSettings();
+  }
+
+  /**
+   * data.json lives inside the vault, so it can arrive by copying a vault or by a tool that syncs the
+   * config folder between devices. Its sync history then describes other files, and acting on it could
+   * trash files that were simply never copied here. A binding kept in this vault's localStorage on this
+   * device tells the two cases apart.
+   */
+  private checkBinding(): boolean {
+    let local: unknown = null;
+    try {
+      local = this.app.loadLocalStorage(BINDING_KEY);
+    } catch {
+      return false;
+    }
+    if (this.settings.bindingId && local === this.settings.bindingId) return false;
+    if (this.settings.bindingId) {
+      // Copied from another vault or device: start a fresh history.
+      this.settings.syncState = {};
+      this.settings.syncRootId = '';
+      new Notice('Encrypted Google Drive Sync: these settings came from another vault or device. ' +
+        'The sync history was reset, so the next sync only compares files and deletes nothing.', 15000);
+    }
+    // No binding yet (first start, or upgrade from 1.2.x): adopt the existing history.
+    this.settings.bindingId = randomId();
+    this.app.saveLocalStorage(BINDING_KEY, this.settings.bindingId);
+    return true;
   }
 
   async saveSettings() {
@@ -174,13 +211,18 @@ export default class E2EGDriveSyncPlugin extends Plugin {
     if (this.settingsBroken || !this.settings.keyData || this.cryptoService.isUnlocked()) return;
     const legacyPassword = this.settings.encryptionPassword;
     try {
-      if (this.settings.deviceWrap) {
+      const wrap = this.getDeviceWrap();
+      if (wrap) {
         const deviceKey = this.getSecret('device');
-        if (deviceKey) await this.cryptoService.unlockWithDevice(deviceKey, this.settings.deviceWrap);
+        if (deviceKey) await this.cryptoService.unlockWithDevice(deviceKey, wrap);
       } else if (legacyPassword) {
         // 1.0.x–1.2.x stored the password itself. Replace it with a device key kept outside the vault.
         await this.cryptoService.unlock(legacyPassword, this.settings.keyData);
-        await this.rememberOnDevice();
+        try {
+          await this.rememberOnDevice();
+        } catch (e) {
+          new Notice(`Encrypted Google Drive Sync: unlocked, but the key could not be remembered on this device (${errorMessage(e)}).`);
+        }
       }
     } catch (e) {
       new Notice(`Encrypted Google Drive Sync: automatic unlock failed (${errorMessage(e)}). Unlock in settings.`);
@@ -194,8 +236,15 @@ export default class E2EGDriveSyncPlugin extends Plugin {
     }
   }
 
+  /** Settings that change what a sync does must not change while one runs. */
+  private assertIdle() {
+    if (this.syncEngine.isSyncing()) throw new Error('Wait for the current sync to finish');
+  }
+
   async createKey(password: string) {
+    this.assertIdle();
     this.settings.keyData = await this.cryptoService.initializeKeyFile(password);
+    this.settings.keyBackupPending = true;
     this.clearDeviceWrap();
     this.keyMismatch = false;
     await this.saveSettings();
@@ -209,16 +258,21 @@ export default class E2EGDriveSyncPlugin extends Plugin {
 
   async changePassword(oldPassword: string, newPassword: string) {
     if (!this.settings.keyData) throw new Error('Create an encryption key first');
+    this.assertIdle();
     // The master key stays the same, so files and any device key remain valid.
     this.settings.keyData = await this.cryptoService.changePassword(oldPassword, newPassword, this.settings.keyData);
+    this.settings.keyBackupPending = true;
     await this.saveSettings();
   }
 
   async restoreKeyFromDrive(password: string) {
     if (!this.driveClient.isConfigured()) throw new Error('Connect Google Drive first');
+    this.assertIdle();
     const keyData: KeyFileData = await this.syncEngine.downloadKeyBackup();
     await this.cryptoService.unlock(password, keyData);
+    this.assertIdle();
     this.settings.keyData = keyData;
+    this.settings.keyBackupPending = false;
     this.clearDeviceWrap();
     this.keyMismatch = false;
     await this.saveSettings();
@@ -227,8 +281,7 @@ export default class E2EGDriveSyncPlugin extends Plugin {
   async rememberOnDevice() {
     const { deviceKey, wrap } = await this.cryptoService.createDeviceWrap();
     if (!this.setSecret('device', deviceKey)) throw new Error('Obsidian secret storage is unavailable on this device');
-    this.settings.deviceWrap = wrap;
-    await this.saveSettings();
+    this.app.saveLocalStorage(DEVICE_WRAP_KEY, wrap);
   }
 
   async forgetOnDevice() {
@@ -237,14 +290,20 @@ export default class E2EGDriveSyncPlugin extends Plugin {
   }
 
   private clearDeviceWrap() {
-    if (this.settings.deviceWrap) this.setSecret('device', '');
-    this.settings.deviceWrap = null;
+    if (this.getDeviceWrap()) this.setSecret('device', '');
+    this.app.saveLocalStorage(DEVICE_WRAP_KEY, null);
+  }
+
+  getDeviceWrap(): DeviceWrap | null {
+    const wrap = this.app.loadLocalStorage(DEVICE_WRAP_KEY) as { iv?: unknown; data?: unknown } | null;
+    return wrap && typeof wrap.iv === 'string' && typeof wrap.data === 'string' ? { iv: wrap.iv, data: wrap.data } : null;
   }
 
   // ─── Google Drive ─────────────────────────────────────────
 
   async connectDrive() {
     const account: DriveAccount = await this.driveClient.authorize();
+    this.assertIdle();
     if (this.settings.googleAccountId && this.settings.googleAccountId !== account.id) {
       // Folder IDs from another account mean nothing here; the folder is looked up again by name.
       this.settings.driveFolderId = '';
@@ -261,6 +320,7 @@ export default class E2EGDriveSyncPlugin extends Plugin {
   }
 
   async setEncryptNames(enabled: boolean) {
+    this.assertIdle();
     const name = this.settings.driveFolderName;
     this.settings.encryptNames = enabled;
     if (enabled && !name.endsWith(NAME_SUFFIX)) this.settings.driveFolderName = `${name}${NAME_SUFFIX}`;
@@ -278,6 +338,7 @@ export default class E2EGDriveSyncPlugin extends Plugin {
     if (!this.cryptoService.isUnlocked()) return refuse('Unlock the master key in settings first');
     if (!this.driveClient.isConfigured()) return refuse('Connect Google Drive in settings first');
     if (this.syncEngine.isSyncing()) return refuse('Sync is already running');
+    if (this.settingTab?.isBusy()) return refuse('Finish the action in settings first');
 
     this.progressNotice = auto ? null : new Notice('Drive sync: starting…', 0);
     this.updateStatusBar('syncing…');
@@ -385,9 +446,9 @@ export function sanitizeSettings(raw: Record<string, unknown>): PluginSettings {
   const bool = (key: keyof PluginSettings) => {
     if (typeof raw[key] === 'boolean') (settings as unknown as Record<string, unknown>)[key] = raw[key];
   };
-  for (const key of ['encryptionPassword', 'secretId', 'googleClientId', 'googleClientSecret', 'googleRefreshToken',
+  for (const key of ['encryptionPassword', 'secretId', 'bindingId', 'googleClientId', 'googleClientSecret', 'googleRefreshToken',
     'googleAccountId', 'googleAccountEmail', 'driveFolderId', 'syncRootId'] as const) str(key);
-  for (const key of ['encryptNames', 'keyBackupOnDrive', 'syncDeletions', 'autoSync'] as const) bool(key);
+  for (const key of ['encryptNames', 'keyBackupOnDrive', 'keyBackupPending', 'syncDeletions', 'autoSync'] as const) bool(key);
 
   if (typeof raw.settingsVersion === 'number') settings.settingsVersion = raw.settingsVersion;
   if (typeof raw.driveFolderName === 'string' && raw.driveFolderName.trim()) {
@@ -395,10 +456,6 @@ export function sanitizeSettings(raw: Record<string, unknown>): PluginSettings {
   }
   if (typeof raw.syncIntervalMinutes === 'number') settings.syncIntervalMinutes = clampInterval(raw.syncIntervalMinutes);
   if (raw.keyData && typeof raw.keyData === 'object') settings.keyData = raw.keyData as KeyFileData;
-  const wrap = raw.deviceWrap as { iv?: unknown; data?: unknown } | null | undefined;
-  if (wrap && typeof wrap.iv === 'string' && typeof wrap.data === 'string') {
-    settings.deviceWrap = { iv: wrap.iv, data: wrap.data };
-  }
   if (Array.isArray(raw.excludePatterns)) {
     settings.excludePatterns = raw.excludePatterns.filter((p): p is string => typeof p === 'string');
   }

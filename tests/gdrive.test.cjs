@@ -179,3 +179,35 @@ test('a pending authorization can be cancelled', async () => {
   assert.equal(drive.isAuthorizing(), false);
   delete globalThis.open;
 });
+
+test('name lookups ignore Drive matches that differ only in letter case', async () => {
+  const { drive } = client();
+  let created = false;
+  route({ api: (req) => {
+    if (req.method === 'POST') { created = true; return json(200, { id: 'newfolder', name: 'Vault' }); }
+    return json(200, { files: [{ id: 'lower', name: 'vault', mimeType: 'application/vnd.google-apps.folder' }] });
+  } });
+  assert.equal(await drive.findOrCreateFolder('Vault'), 'newfolder');
+  assert.equal(created, true);
+});
+
+test('a failed authorization keeps using the current account', async () => {
+  const { drive, store } = client('old-refresh');
+  globalThis.open = (url) => {
+    const opened = new URL(url);
+    const redirect = new URL(opened.searchParams.get('redirect_uri'));
+    redirect.searchParams.set('state', opened.searchParams.get('state'));
+    redirect.searchParams.set('code', 'code');
+    void fetch(redirect);
+  };
+  route({
+    token: (req) => new URLSearchParams(req.body).get('grant_type') === 'authorization_code'
+      ? tokenOk({ access_token: 'other-account', refresh_token: 'other-refresh' }) : tokenOk({ access_token: 'own' }),
+    api: (req) => (req.url.includes('/about') ? json(500, {}) : json(200, { files: [] })),
+  });
+  await assert.rejects(drive.authorize(), /Could not read the Google account/);
+  assert.equal(store.token, 'old-refresh');
+  await drive.listFiles('folder1');
+  assert.equal(calls.at(-1).headers.Authorization, 'Bearer own');
+  delete globalThis.open;
+});

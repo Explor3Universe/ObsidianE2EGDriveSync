@@ -115,3 +115,10 @@ test('locking clears every key', async () => {
   await assert.rejects(crypto.encryptName('', 'x'), /locked/);
   await assert.rejects(crypto.createDeviceWrap(), /locked/);
 });
+
+test('a wrong password does not lock a key that is already unlocked', async () => {
+  const crypto = new CryptoService();
+  const key = await crypto.initializeKeyFile('right-password');
+  await assert.rejects(crypto.unlock('wrong-password', key), /Wrong password/);
+  assert.equal(crypto.isUnlocked(), true);
+});

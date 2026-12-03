@@ -70,6 +70,7 @@ class FakeDrive {
   meta(item) {
     return {
       id: item.id, name: item.name, mimeType: item.mimeType, md5Checksum: item.md5Checksum,
+      createdTime: `2026-01-01T00:00:${String(item.created).padStart(6, '0')}Z`,
       size: item.size, trashed: item.trashed, appProperties: { ...item.appProperties },
     };
   }

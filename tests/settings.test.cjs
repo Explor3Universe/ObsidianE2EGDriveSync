@@ -20,8 +20,10 @@ function fixture() {
     syncEngine: { isSyncing: () => syncing },
     saveSettings: async () => { calls.saves++; },
     setupAutoSync: () => { calls.timers++; },
-    rememberOnDevice: async () => { calls.remembered++; plugin.settings.deviceWrap = { iv: 'a', data: 'b' }; },
-    forgetOnDevice: async () => { calls.forgotten++; plugin.settings.deviceWrap = null; },
+    wrap: null,
+    getDeviceWrap: () => plugin.wrap,
+    rememberOnDevice: async () => { calls.remembered++; plugin.wrap = { iv: 'a', data: 'b' }; },
+    forgetOnDevice: async () => { calls.forgotten++; plugin.wrap = null; },
   };
   const tab = new E2EGDriveSyncSettingTab({}, plugin);
   return { tab, plugin, calls, beginSync: () => { syncing = true; } };
@@ -106,14 +108,14 @@ test('loaded settings are validated and never share the default objects', () => 
   const s = sanitizeSettings({
     syncIntervalMinutes: 99999999, autoSync: 'yes', driveFolderName: '  ', excludePatterns: ['ok', 5],
     syncState: { good: { driveFileId: 'i', contentHash: 'h', remoteChecksum: 'c' }, bad: { driveFileId: 1 } },
-    deviceWrap: { iv: 1 }, folderCache: { stale: 'x' }, googleAccessToken: 'old',
+    deviceWrap: { iv: 'a', data: 'b' }, folderCache: { stale: 'x' }, googleAccessToken: 'old',
   });
   assert.equal(s.syncIntervalMinutes, 10080);
   assert.equal(s.autoSync, false);
   assert.equal(s.driveFolderName, DEFAULT_SETTINGS.driveFolderName);
   assert.deepEqual(s.excludePatterns, ['ok']);
   assert.deepEqual(Object.keys(s.syncState), ['good']);
-  assert.equal(s.deviceWrap, null);
+  assert.equal('deviceWrap' in s, false, 'the device wrap lives in localStorage, not data.json');
   assert.equal('folderCache' in s, false);
   assert.equal('googleAccessToken' in s, false);
 });

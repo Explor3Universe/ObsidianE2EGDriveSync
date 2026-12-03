@@ -1,7 +1,7 @@
 import { TFile, Vault } from 'obsidian';
 import { CryptoService, validateKeyData } from './crypto';
 import { FOLDER_MIME, GoogleDriveClient } from './gdrive';
-import { DriveFile, FileSyncRecord, KeyFileData, PluginSettings } from './types';
+import { DriveFile, FileSyncRecord, KeyFileData, NAME_SUFFIX, PluginSettings } from './types';
 
 /** Password-protected copy of the key file in the root of the Drive folder. */
 export const KEY_BACKUP_NAME = 'egds-key.json';
@@ -44,8 +44,9 @@ export class SyncAbortedError extends Error {
 }
 
 export class MassDeletionError extends Error {
-  constructor(readonly count: number) {
-    super(`This sync would move ${count} files to the trash, so nothing was changed. ` +
+  constructor(readonly paths: string[]) {
+    super(`This sync would move ${paths.length} files to the trash, so nothing was changed: ` +
+      `${paths.slice(0, 8).join(', ')}${paths.length > 8 ? ', …' : ''}. ` +
       'If you deleted or moved them on purpose, run the command "Sync now and apply deletions".');
     this.name = 'MassDeletionError';
   }
@@ -65,7 +66,7 @@ type Action =
   | { type: 'reconcile'; path: string; file: TFile; remote: DriveFile }
   | { type: 'delete-remote'; path: string; remote: DriveFile }
   | { type: 'delete-local'; path: string; file: TFile }
-  | { type: 'duplicate'; path: string; remote: DriveFile }
+  | { type: 'duplicate'; path: string; remote: DriveFile; primary: DriveFile; known: string[] }
   | { type: 'forget'; path: string };
 
 const ACTION_ORDER: Record<Action['type'], number> = {
@@ -78,7 +79,8 @@ const ACTION_ORDER: Record<Action['type'], number> = {
 
 interface RemoteTree {
   files: Map<string, DriveFile>;
-  extras: Array<{ path: string; file: DriveFile }>;
+  /** Further Drive copies of a path, next to the copy every device keeps (the oldest). */
+  extras: Array<{ path: string; file: DriveFile; primary: DriveFile }>;
   /** Plaintext folder path → Drive folder ID. The root is ''. */
   folders: Map<string, string>;
   undecodable: number;
@@ -98,7 +100,9 @@ export class SyncEngine {
   private stats: SyncStats = emptyStats();
   private lastSave = 0;
   private unsaved = 0;
-  private keyBackupState = '';
+  /** Name mode for the running sync; a settings change mid-sync must not mix modes. */
+  private names = false;
+  private trashedThisRun = new Set<string>();
 
   constructor(vault: Vault, crypto: CryptoService, drive: GoogleDriveClient, settings: PluginSettings, host: SyncHost) {
     this.vault = vault;
@@ -129,6 +133,8 @@ export class SyncEngine {
     this.syncing = true;
     this.aborted = false;
     this.stats = emptyStats();
+    this.names = this.settings.encryptNames;
+    this.trashedThisRun = new Set();
     this.lastSave = Date.now();
     this.unsaved = 0;
 
@@ -144,9 +150,7 @@ export class SyncEngine {
       this.checkAborted();
 
       await this.verifyRoot(root, tree);
-      if (this.settings.keyBackupOnDrive && this.settings.keyData) {
-        await this.ensureKeyBackup(root.id, tree.keyBackup);
-      }
+      await this.syncKeyBackup(root.id, tree.keyBackup);
       if (tree.undecodable > 0) {
         this.stats.skipped.push(`${tree.undecodable} Drive item(s) could not be decrypted and were ignored`);
       }
@@ -179,8 +183,13 @@ export class SyncEngine {
 
   /** Downloads and validates the key backup stored in the Drive folder, without creating anything. */
   async downloadKeyBackup(): Promise<KeyFileData> {
-    const folders = await this.drive.findChildren('root', this.settings.driveFolderName, true);
-    if (folders.length === 0) throw new Error(`No folder named "${this.settings.driveFolderName}" on Google Drive`);
+    const name = this.settings.driveFolderName;
+    const base = name.endsWith(NAME_SUFFIX) ? name.slice(0, -NAME_SUFFIX.length) : name;
+    const folders: DriveFile[] = [];
+    for (const candidate of new Set([name, base, `${base}${NAME_SUFFIX}`])) {
+      folders.push(...await this.drive.findChildren('root', candidate, true));
+    }
+    if (folders.length === 0) throw new Error(`No folder named "${name}" on Google Drive`);
     for (const folder of folders) {
       const backups = await this.drive.findChildren(folder.id, KEY_BACKUP_NAME, false);
       if (backups.length === 0) continue;
@@ -223,7 +232,7 @@ export class SyncEngine {
     }
 
     const props = root.appProperties ?? {};
-    const format = this.settings.encryptNames ? FORMAT_ENCRYPTED_NAMES : FORMAT_PLAIN_NAMES;
+    const format = this.names ? FORMAT_ENCRYPTED_NAMES : FORMAT_PLAIN_NAMES;
     if (props.egdsFormat && props.egdsFormat !== format) {
       throw new Error(props.egdsFormat === FORMAT_ENCRYPTED_NAMES
         ? 'This Google Drive folder uses encrypted file names. Turn on "Encrypt file and folder names" or choose another folder.'
@@ -238,7 +247,7 @@ export class SyncEngine {
     const props = root.appProperties ?? {};
     if (props.egdsFormat && props.egdsKeyId) return;
 
-    if (this.settings.encryptNames && tree.undecodable > 0) {
+    if (this.names && tree.undecodable > 0) {
       throw new Error('This Google Drive folder already holds files synced with plain names. ' +
         'Choose a new, empty folder for encrypted names.');
     }
@@ -254,26 +263,30 @@ export class SyncEngine {
       }
     }
     await this.drive.setAppProperties(root.id, {
-      egdsFormat: this.settings.encryptNames ? FORMAT_ENCRYPTED_NAMES : FORMAT_PLAIN_NAMES,
+      egdsFormat: this.names ? FORMAT_ENCRYPTED_NAMES : FORMAT_PLAIN_NAMES,
       egdsKeyId: this.crypto.getKeyId(),
     });
   }
 
-  private async ensureKeyBackup(rootId: string, existing?: DriveFile): Promise<void> {
+  /**
+   * Keeps the password-protected key copy on Drive in line with the setting. Only a device whose key data
+   * changed (new key or new password) replaces an existing copy, so an older device cannot put back a copy
+   * that opens with an old password.
+   */
+  private async syncKeyBackup(rootId: string, existing?: DriveFile): Promise<void> {
+    if (!this.settings.keyBackupOnDrive || !this.settings.keyData) {
+      if (existing && !this.settings.keyBackupOnDrive) await this.drive.trashFile(existing.id);
+      return;
+    }
+    if (existing && !this.settings.keyBackupPending) return;
     const content = JSON.stringify({
       format: KEY_BACKUP_FORMAT, version: 1, keyId: this.crypto.getKeyId(), keyData: this.settings.keyData,
     }, null, 2);
-    if (existing && this.keyBackupState === `${existing.id}:${existing.md5Checksum ?? ''}:${content}`) return;
-
     const bytes = new TextEncoder().encode(content).buffer;
-    let saved: DriveFile;
-    if (existing) {
-      const current = new TextDecoder().decode(await this.drive.downloadFile(existing.id));
-      saved = current === content ? existing : await this.drive.updateContent(existing.id, bytes);
-    } else {
-      saved = await this.drive.createFile(KEY_BACKUP_NAME, bytes, rootId);
-    }
-    this.keyBackupState = `${saved.id}:${saved.md5Checksum ?? ''}:${content}`;
+    if (existing) await this.drive.updateContent(existing.id, bytes);
+    else await this.drive.createFile(KEY_BACKUP_NAME, bytes, rootId);
+    this.settings.keyBackupPending = false;
+    this.unsaved++;
   }
 
   // --- Scanning ---
@@ -320,6 +333,7 @@ export class SyncEngine {
       files: new Map(), extras: [], folders: new Map([['', rootId]]), undecodable: 0,
     };
     const visited = new Set<string>();
+    const byPath = new Map<string, DriveFile[]>();
 
     const walk = async (folderId: string, basePath: string): Promise<void> => {
       if (visited.has(folderId)) return;
@@ -333,7 +347,7 @@ export class SyncEngine {
         }
 
         let name: string | null;
-        if (this.settings.encryptNames) {
+        if (this.names) {
           name = await this.crypto.decryptName(basePath, child.name);
           if (name === null) {
             tree.undecodable++;
@@ -355,21 +369,21 @@ export class SyncEngine {
           await walk(child.id, path);
         } else {
           if (this.shouldExclude(path)) continue;
-          const first = tree.files.get(path);
-          if (!first) {
-            tree.files.set(path, child);
-          } else if (child.id === this.settings.syncState[path]?.driveFileId) {
-            // Keep the copy this device already tracks; treat the other as the extra.
-            tree.extras.push({ path, file: first });
-            tree.files.set(path, child);
-          } else {
-            tree.extras.push({ path, file: child });
-          }
+          const copies = byPath.get(path);
+          if (copies) copies.push(child);
+          else byPath.set(path, [child]);
         }
       }
     };
 
     await walk(rootId, '');
+    for (const [path, copies] of byPath) {
+      // Every device must keep the same copy, or two devices could each trash the other's.
+      copies.sort(compareAge);
+      const [primary, ...extras] = copies;
+      tree.files.set(path, primary);
+      for (const file of extras) tree.extras.push({ path, file, primary });
+    }
     return tree;
   }
 
@@ -381,7 +395,13 @@ export class SyncEngine {
     const deletions = this.settings.syncDeletions;
     const paths = new Set<string>([...local.keys(), ...tree.files.keys()]);
     for (const path of Object.keys(records)) {
-      if (!this.shouldExclude(path)) paths.add(path);
+      if (this.shouldExclude(path)) {
+        // Excluded files are left alone; a later un-exclude must not read as a deletion.
+        delete records[path];
+        this.unsaved++;
+      } else {
+        paths.add(path);
+      }
     }
 
     for (const path of paths) {
@@ -431,15 +451,31 @@ export class SyncEngine {
       }
     }
 
-    for (const extra of tree.extras) actions.push({ type: 'duplicate', path: extra.path, remote: extra.file });
+    for (const extra of tree.extras) {
+      // Hashes known before this sync changes anything: an extra equal to one of them needs no copy.
+      const known: string[] = [];
+      const record = records[extra.path];
+      if (record) known.push(record.contentHash);
+      const file = local.get(extra.path);
+      if (file) {
+        try {
+          known.push(await this.hashFile(file));
+        } catch {
+          // Compared again when the duplicate is resolved.
+        }
+      }
+      actions.push({ type: 'duplicate', path: extra.path, remote: extra.file, primary: extra.primary, known });
+    }
     return actions;
   }
 
   private enforceDeletionLimit(actions: Action[], options: SyncOptions): void {
     if (options.allowMassDeletion) return;
-    const count = actions.filter(a => a.type === 'delete-local' || a.type === 'delete-remote').length;
+    const paths = actions.filter(a => a.type === 'delete-local' || a.type === 'delete-remote').map(a => a.path);
     const tracked = Object.keys(this.settings.syncState).length;
-    if (count >= MASS_DELETE_MIN && count > tracked * MASS_DELETE_RATIO) throw new MassDeletionError(count);
+    if (paths.length >= MASS_DELETE_MIN && paths.length > tracked * MASS_DELETE_RATIO) {
+      throw new MassDeletionError(paths);
+    }
   }
 
   // --- Execution ---
@@ -451,7 +487,7 @@ export class SyncEngine {
       case 'reconcile': return this.reconcile(action.path, action.file, action.remote, 0);
       case 'delete-remote': return this.deleteRemote(action.path, action.remote);
       case 'delete-local': return this.deleteLocal(action.path);
-      case 'duplicate': return this.resolveDuplicate(action.path, action.remote);
+      case 'duplicate': return this.resolveDuplicate(action.path, action.remote, action.primary, action.known);
       case 'forget':
         delete this.settings.syncState[action.path];
         this.unsaved++;
@@ -542,6 +578,7 @@ export class SyncEngine {
         return this.download(path, fresh);
       }
       await this.drive.trashFile(remote.id);
+      this.trashedThisRun.add(remote.id);
     }
     delete this.settings.syncState[path];
     this.unsaved++;
@@ -550,6 +587,13 @@ export class SyncEngine {
 
   private async deleteLocal(path: string): Promise<void> {
     const current = this.vault.getFileByPath(path);
+    const tracked = this.settings.syncState[path]?.driveFileId;
+    const stillOnDrive = current && tracked ? await this.drive.getFile(tracked) : null;
+    if (current && stillOnDrive && !stillOnDrive.trashed) {
+      // The Drive copy this device knows still exists, just not at this path (renamed or moved on Drive).
+      // Not a deletion: keep the file and upload it again.
+      return this.upload(path, current, undefined, 0);
+    }
     if (current) {
       const hash = await this.crypto.hashContent(await this.vault.readBinary(current));
       if (hash !== this.settings.syncState[path]?.contentHash) {
@@ -565,17 +609,28 @@ export class SyncEngine {
   }
 
   /** An extra Drive copy of a path, usually from two devices creating the same file at once. */
-  private async resolveDuplicate(path: string, extra: DriveFile): Promise<void> {
+  private async resolveDuplicate(path: string, extra: DriveFile, primary: DriveFile, known: string[]): Promise<void> {
+    if (!this.trashedThisRun.has(primary.id)) {
+      const survivor = await this.drive.getFile(primary.id);
+      if (!survivor || survivor.trashed) {
+        // The copy every device keeps is gone; leave this one for the next sync to treat as the file.
+        return;
+      }
+    }
     const content = await this.decryptContent(await this.drive.downloadFile(extra.id), path);
     const hash = await this.crypto.hashContent(content);
+    const hashes = new Set(known);
     const local = this.vault.getFileByPath(path);
-    const localHash = local ? await this.crypto.hashContent(await this.vault.readBinary(local)) : null;
-    if (hash !== localHash && hash !== this.settings.syncState[path]?.contentHash) {
+    if (local) hashes.add(await this.crypto.hashContent(await this.vault.readBinary(local)));
+    const record = this.settings.syncState[path];
+    if (record) hashes.add(record.contentHash);
+    if (!hashes.has(hash)) {
       const copy = await this.writeConflictCopy(path, content);
       this.stats.conflicts++;
       this.stats.skipped.push(`${path}: an extra copy on Google Drive was saved as ${copy}`);
     }
     await this.drive.trashFile(extra.id);
+    this.trashedThisRun.add(extra.id);
   }
 
   // --- Helpers ---
@@ -610,11 +665,11 @@ export class SyncEngine {
   }
 
   private encryptContent(content: ArrayBuffer, path: string): Promise<ArrayBuffer> {
-    return this.settings.encryptNames ? this.crypto.encrypt(content, path) : this.crypto.encrypt(content);
+    return this.names ? this.crypto.encrypt(content, path) : this.crypto.encrypt(content);
   }
 
   private decryptContent(data: ArrayBuffer, path: string): Promise<ArrayBuffer> {
-    return this.crypto.decrypt(data, path, this.settings.encryptNames);
+    return this.crypto.decrypt(data, path, this.names);
   }
 
   /** Finds or creates the remote parent folder and returns the Drive name for a vault path. */
@@ -627,14 +682,14 @@ export class SyncEngine {
       const current = parentPath ? `${parentPath}/${part}` : part;
       let id = this.folders.get(current);
       if (!id) {
-        const name = this.settings.encryptNames ? await this.crypto.encryptName(parentPath, part) : part;
+        const name = this.names ? await this.crypto.encryptName(parentPath, part) : part;
         id = await this.drive.findOrCreateFolder(name, parentId);
         this.folders.set(current, id);
       }
       parentId = id;
       parentPath = current;
     }
-    const name = this.settings.encryptNames
+    const name = this.names
       ? await this.crypto.encryptName(parentPath, fileName)
       : `${fileName}.enc`;
     return { parentId, name };
@@ -666,6 +721,14 @@ export class SyncEngine {
       if (!this.vault.getFolderByPath(current)) await this.vault.createFolder(current);
     }
   }
+}
+
+/** Oldest first by creation time, then by ID, so every device orders copies the same way. */
+function compareAge(a: DriveFile, b: DriveFile): number {
+  const at = a.createdTime ?? '';
+  const bt = b.createdTime ?? '';
+  if (at !== bt) return at < bt ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 function emptyStats(): SyncStats {

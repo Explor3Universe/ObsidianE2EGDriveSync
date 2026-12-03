@@ -438,3 +438,120 @@ test('entries an older version uploads into an encrypted-name folder are ignored
   assert.deepEqual([...a.vault.files.keys()], ['n.md']);
   assert.ok(stats.skipped.some(s => s.includes('could not be decrypted')));
 });
+
+// --- Regressions found by the pre-release review ---
+
+test('two devices resolving the same duplicate keep the same copy, so the note survives', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'daily.md': 'same text' });
+  const b = await device(drive, { 'daily.md': 'same text' });
+  // Both create the file at the same time: Drive ends up with two copies, each device tracking its own.
+  await Promise.all([a.sync(), b.sync()]);
+  const copies = () => drive.children(root(drive).id).filter(i => i.name === 'daily.md.enc');
+  if (copies().length < 2) {
+    const blob = await a.crypto.encrypt(new TextEncoder().encode('same text').buffer);
+    drive.add({ name: 'daily.md.enc', parent: root(drive).id, bytes: Buffer.from(blob) });
+    b.settings.syncState['daily.md'].driveFileId = copies()[1].id;
+    b.settings.syncState['daily.md'].remoteChecksum = copies()[1].md5Checksum;
+  }
+  await Promise.all([a.sync(), b.sync()]);
+  await Promise.all([a.sync(), b.sync()]);
+  await Promise.all([a.sync(), b.sync()]);
+  assert.equal(copies().length, 1);
+  assert.equal(a.vault.text('daily.md'), 'same text');
+  assert.equal(b.vault.text('daily.md'), 'same text');
+  assert.deepEqual([...conflicts(a.vault), ...conflicts(b.vault)], []);
+});
+
+test('a local file is not deleted while the Drive copy it was synced with still exists elsewhere', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'note.md': 'body' });
+  await a.sync();
+  // Renamed in the Drive web interface: the tracked copy lives on under another name.
+  drive.children(root(drive).id).find(i => i.name === 'note.md.enc').name = 'renamed.md.enc';
+  await a.sync();
+  assert.equal(a.vault.text('note.md'), 'body');
+  assert.equal(a.vault.text('renamed.md'), 'body');
+});
+
+test('an older device never puts back a key backup that opens with an old password', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'n.md': 'x' }, { keyBackupPending: true });
+  await a.sync();
+  const b = await device(drive, {}, { keyBackupPending: false });
+  await b.sync();
+
+  a.settings.keyData = await a.crypto.changePassword('correct horse battery', 'new password 2', a.settings.keyData);
+  a.settings.keyBackupPending = true;
+  await a.sync();
+  drive.calls = [];
+  await b.sync();
+  await b.sync();
+  assert.ok(!drive.calls.includes('updateContent'));
+  const restored = await b.engine.downloadKeyBackup();
+  const probe = new CryptoService();
+  await probe.unlock('new password 2', restored);
+  await assert.rejects(new CryptoService().unlock('correct horse battery', restored));
+  // Put the shared key's password back for the other tests.
+  a.settings.keyData = await a.crypto.changePassword('new password 2', 'correct horse battery', a.settings.keyData);
+});
+
+test('turning the key backup off moves it to the Drive trash', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'n.md': 'x' }, { keyBackupPending: true });
+  await a.sync();
+  assert.ok(drive.children(root(drive).id).some(i => i.name === KEY_BACKUP_NAME));
+  a.settings.keyBackupOnDrive = false;
+  await a.sync();
+  assert.ok(!drive.children(root(drive).id).some(i => i.name === KEY_BACKUP_NAME));
+});
+
+test('removing an exclusion does not delete the files that were excluded', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'Archive/1.md': 'one', 'Archive/2.md': 'two', 'n.md': 'n' });
+  await a.sync();
+  const b = await device(drive);
+  await b.sync();
+  b.settings.excludePatterns = ['Archive/'];
+  await b.sync();
+  b.vault.files.delete('Archive/1.md');
+  b.vault.files.delete('Archive/2.md');
+  await b.sync();
+  b.settings.excludePatterns = [];
+  const stats = await b.sync();
+  assert.equal(stats.deletedRemote, 0);
+  assert.equal(b.vault.text('Archive/1.md'), 'one');
+  await a.sync();
+  assert.equal(a.vault.text('Archive/2.md'), 'two');
+});
+
+test('deleting a note that also has an identical extra copy on Drive does not bring it back', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'n.md': 'same' });
+  await a.sync();
+  const blob = await a.crypto.encrypt(new TextEncoder().encode('same').buffer);
+  drive.add({ name: 'n.md.enc', parent: root(drive).id, bytes: Buffer.from(blob) });
+  a.vault.files.delete('n.md');
+  await a.sync();
+  await a.sync();
+  assert.equal(a.vault.files.size, 0);
+  assert.deepEqual(conflicts(a.vault), []);
+});
+
+test('a mass-deletion stop names the files it would delete', async () => {
+  const drive = new FakeDrive();
+  const files = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`gone${i}.md`, `${i}`]));
+  const a = await device(drive, files);
+  await a.sync();
+  a.vault.files.clear();
+  await assert.rejects(a.sync(), (e) => e instanceof MassDeletionError && /gone0\.md/.test(e.message));
+});
+
+test('changing the name mode during a sync does not mix plain and encrypted names', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'x/one.md': '1', 'x/two.md': '2' }, { encryptNames: true });
+  drive.hooks.createFile = async () => { a.settings.encryptNames = false; };
+  await a.sync();
+  const names = [...drive.items.values()].filter(i => i.name !== 'Vault' && i.name !== KEY_BACKUP_NAME).map(i => i.name);
+  assert.ok(names.every(n => /^[A-Za-z0-9_-]+$/.test(n)), names.join(', '));
+});

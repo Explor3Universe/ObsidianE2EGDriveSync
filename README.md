@@ -86,7 +86,7 @@ Open **Settings → Encrypted Google Drive Sync**:
 3. If you turned on name encryption, turn it on here too, so both devices use the same Drive folder.
 4. Sync. Files that are identical on both sides are matched without creating copies.
 
-If you turned off **Keep a key backup on Google Drive**, copy `keyData` from the first device's `data.json` instead. A device that creates a new key cannot read an existing backup, and the plugin refuses to upload to a folder encrypted with a different key.
+If **Keep a key backup on Google Drive** is off, copy `keyData` from the first device's `data.json` instead. A device that creates a new key cannot read an existing backup, and the plugin refuses to upload to a folder encrypted with a different key.
 
 ## Encrypted file and folder names
 
@@ -108,13 +108,15 @@ Devices with older versions must not sync the encrypted folder: they cannot read
 | Changed on both sides | Save the Drive version as a `(conflict …)` copy, upload the local version |
 | Present on both sides without a sync record (new device, reset) | Identical: just record it. Different: as above |
 | Deleted or renamed locally | Move the Drive copy to the Drive trash (kept for 30 days) |
-| Deleted on another device | Move the local copy to the trash configured in Obsidian |
+| Deleted on another device | Move the local copy to the trash, following Obsidian's **Deleted files** option |
 | Deleted on one side, edited on the other | The edit wins and the file is restored |
 | Two copies of one file on Drive | Keep one, save a differing copy as a conflict copy, move the extra to the Drive trash |
 
 - If one sync would move many files to the trash (10 or more, and over a fifth of the synced files), it stops without changing anything. Run **Sync now and apply deletions** to confirm.
-- Turn off **Sync deletions** to never delete anything, as in versions before 1.3.0.
+- Turn off **Sync deletions** to stop propagating deletions and renames, as in versions before 1.3.0. Extra duplicate copies on Drive are still moved to the Drive trash after their content is kept.
+- A deletion is always recoverable from the Drive trash for 30 days, even if Obsidian is set to delete files permanently on the other devices.
 - Before every upload the plugin checks that the file on Drive has not changed since the scan, so a concurrent edit from another device becomes a conflict copy instead of being overwritten.
+- Each device keeps its own sync history. If the plugin's `data.json` arrives from another vault or device (a copied vault, or a tool that syncs the settings folder), the plugin notices, resets that history and only compares files on the next sync, so nothing is deleted by mistake.
 - Exclude patterns: `*.ext` matches an extension in any letter case; `folder/` matches a folder of that name at any depth; `a/b/` matches from the vault root; any other text matches paths that contain it. Excluded files are never deleted on either side.
 
 ## Security
@@ -124,7 +126,8 @@ Devices with older versions must not sync the encrypted folder: they cannot read
 - The master key is wrapped with a key derived from your password. The raw master key is never written to disk.
 - **Remember on this device** does not store your password. It wraps the master key with a random device key kept in Obsidian's secret storage, outside the vault. Plugin data copied to another place cannot unlock without it.
 - The Google refresh token is kept in Obsidian's secret storage as well.
-- The key backup on Drive is protected only by your password and PBKDF2, so its strength depends on the password. Use a long, unique password, or turn the backup off and keep your own copy of `keyData`.
+- The key backup on Drive is protected only by your password and PBKDF2, so its strength depends on the password. Use a long, unique password, or turn the backup off and keep your own copy of `keyData`. Turning it off moves the backup to the Drive trash; Drive may keep earlier revisions of the file for a while.
+- Only the device where you created the key or changed the password updates the key backup. Other devices keep unlocking with their own copy until you restore the key from Google Drive there.
 - Changing the password re-wraps the same master key. It does not make copies of the old key data, or the old password, useless; anyone holding both can still decrypt the backup.
 - Google Drive scope is `drive.file`: the plugin can only see files created through your OAuth client.
 
@@ -132,9 +135,11 @@ Devices with older versions must not sync the encrypted folder: they cannot read
 
 ### To 1.3.0
 
+- **Update every device.** A device still on 1.2.x keeps syncing plain-name folders, but it re-uploads files that were deleted or renamed on other devices.
 - A password saved by **Remember password** in earlier versions is replaced by a device key on first start and removed from `data.json`.
 - Existing Drive folders keep working with plain names. The first sync marks the folder with the key it belongs to.
 - Deletions and renames are now synced through the trash; turn off **Sync deletions** to keep the old behavior.
+- The key backup on Drive stays off for existing installations; turn on **Keep a key backup on Google Drive** if you want it.
 
 ### From a manually installed 1.0.x
 

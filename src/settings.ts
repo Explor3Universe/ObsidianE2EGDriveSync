@@ -38,6 +38,10 @@ export class E2EGDriveSyncSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
+  isBusy(): boolean {
+    return this.busy;
+  }
+
   getSettingDefinitions(): SettingDefinitionItem[] {
     const settings = () => this.plugin.settings;
     const hasKey = () => !!settings().keyData;
@@ -86,7 +90,7 @@ export class E2EGDriveSyncSettingTab extends PluginSettingTab {
             visible: hasKey,
             control: {
               type: 'toggle', key: 'rememberDevice',
-              disabled: () => locked() || (!unlocked() && !settings().deviceWrap),
+              disabled: () => locked() || (!unlocked() && !this.plugin.getDeviceWrap()),
             },
           },
         ],
@@ -101,7 +105,8 @@ export class E2EGDriveSyncSettingTab extends PluginSettingTab {
             this.validatePassword(newPassword, newConfirmation);
             await this.plugin.changePassword(oldPassword, newPassword);
             this.clearInputs();
-            new Notice('Password changed. Other devices keep working; they use the same key.');
+            new Notice('Password changed. The key backup on Google Drive is updated at the next sync. ' +
+              'Other devices keep unlocking with the old password until you restore the key from Google Drive there.', 10000);
           }),
         ],
       },
@@ -165,7 +170,7 @@ export class E2EGDriveSyncSettingTab extends PluginSettingTab {
           {
             name: 'Keep a key backup on Google Drive',
             desc: 'Stores your key, protected by your password, in the Drive folder, so a new device can restore it with the password alone. ' +
-              'Turn off only if you keep your own copy of the plugin settings.',
+              'Its strength depends on your password. Turning this off moves the backup to the Drive trash at the next sync.',
             control: { type: 'toggle', key: 'keyBackupOnDrive', disabled: locked },
           },
           this.actionSetting('Sync now', () => this.plugin.runSync(), undefined, () => !unlocked() || !connected()),
@@ -174,6 +179,7 @@ export class E2EGDriveSyncSettingTab extends PluginSettingTab {
               'The next sync compares every file with Google Drive again. Identical files are kept as they are; ' +
               'files that differ get a conflict copy. Nothing is deleted.', 'Reset');
             if (!ok) return;
+            if (this.plugin.syncEngine.isSyncing()) throw new Error('Wait for the current sync to finish');
             this.plugin.settings.syncState = {};
             await this.plugin.saveSettings();
             new Notice('Sync state reset');
@@ -191,7 +197,7 @@ export class E2EGDriveSyncSettingTab extends PluginSettingTab {
   getControlValue(key: string): unknown {
     const settings = this.plugin.settings;
     switch (key) {
-      case 'rememberDevice': return !!settings.deviceWrap;
+      case 'rememberDevice': return !!this.plugin.getDeviceWrap();
       case 'excludePatterns': return settings.excludePatterns.join('\n');
       case 'googleClientId': return settings.googleClientId;
       case 'googleClientSecret': return settings.googleClientSecret;
