@@ -1,9 +1,9 @@
 {
   "id": "encrypted-gdrive-sync",
   "name": "Encrypted Google Drive Sync",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "minAppVersion": "1.13.0",
-  "description": "Sync file contents with Google Drive using AES-256-GCM encryption, with encryption keys kept on your device.",
+  "description": "Sync your vault with Google Drive using AES-256-GCM encryption, with encryption keys kept on your device. File and folder names can be encrypted too.",
   "author": "Nikita Sizikov",
   "authorUrl": "https://github.com/Explor3Universe",
   "isDesktopOnly": true
