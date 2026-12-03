@@ -592,3 +592,59 @@ test('devices with different key backup settings do not fight over the backup', 
   assert.equal(backups.length, 1);
   assert.equal(backups[0].trashed, false);
 });
+
+test('a duplicate is left alone while this device still tracks it (the kept copy failed to download)', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'm.md': 'A text' });
+  await a.sync();
+  const b = await device(drive, { 'm.md': 'B text' });
+  const blob = await b.crypto.encrypt(new TextEncoder().encode('B text').buffer);
+  const id = drive.add({ name: 'm.md.enc', parent: root(drive).id, bytes: Buffer.from(blob) });
+  const hash = require('node:crypto').createHash('sha256').update('B text').digest('hex');
+  b.settings.syncRootId = root(drive).id;
+  b.settings.syncState['m.md'] = { driveFileId: id, contentHash: hash, remoteChecksum: drive.items.get(id).md5Checksum };
+  const primaryId = drive.children(root(drive).id).find(i => i.name === 'm.md.enc').id;
+  const client = b.engine.drive;
+  const download = client.downloadFile;
+  client.downloadFile = async (fileId) => { if (fileId === primaryId) throw new Error('offline'); return download(fileId); };
+  await b.sync();
+  assert.equal(drive.items.get(id).trashed, false, 'the extra holding B text stays');
+  client.downloadFile = download;
+  await b.sync();
+  await a.sync();
+  const texts = [a, b].flatMap(dev => [...dev.vault.files.values()].map(f => f.data.toString()));
+  assert.ok(texts.includes('A text') && texts.includes('B text'));
+});
+
+test('a new password replaces an existing backup even where this device keeps the backup off', async () => {
+  const drive = new FakeDrive();
+  const d = await device(drive, { 'n.md': 'x' }, { keyBackupOnDrive: true, keyBackupPending: true });
+  await d.sync();
+  const a = await device(drive, {}, { keyBackupOnDrive: false, keyBackupPending: false });
+  await a.sync();
+  a.settings.keyData = await a.crypto.changePassword('correct horse battery', 'rotated password', a.settings.keyData);
+  a.settings.keyBackupPending = true;
+  await a.sync();
+  await d.sync();
+  await new CryptoService().unlock('rotated password', await d.engine.downloadKeyBackup());
+  a.settings.keyData = await a.crypto.changePassword('rotated password', 'correct horse battery', a.settings.keyData);
+});
+
+test('history adopted from 1.2.x never deletes until a sync confirms it', async () => {
+  const drive = new FakeDrive();
+  const a = await device(drive, { 'old.md': 'o', 'new.md': 'created on A' });
+  await a.sync();
+  // B upgrades with a history shared from A that also lists new.md, which B never downloaded.
+  const b = await device(drive, { 'old.md': 'o' });
+  b.settings.syncRootId = root(drive).id;
+  b.settings.syncState = structuredClone(a.settings.syncState);
+  for (const record of Object.values(b.settings.syncState)) record.legacy = true;
+  const stats = await b.sync();
+  assert.equal(stats.deletedRemote + stats.deletedLocal, 0);
+  assert.equal(b.vault.text('new.md'), 'created on A');
+  assert.ok(Object.values(b.settings.syncState).every(r => !r.legacy), 'confirmed records lose the flag');
+
+  b.vault.files.delete('old.md');
+  const after = await b.sync();
+  assert.equal(after.deletedRemote, 1, 'once confirmed, deletions work again');
+});

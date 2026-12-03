@@ -29,6 +29,7 @@ export default class E2EGDriveSyncPlugin extends Plugin {
   private autoSyncIntervalId: number | null = null;
   private lastAutoError = '';
   private unloaded = false;
+  private externalChangePending = false;
   private deviceId = '';
   private stateFile = '';
 
@@ -135,7 +136,9 @@ export default class E2EGDriveSyncPlugin extends Plugin {
       this.settings.syncRootId = state.syncRootId;
     } else if (typeof raw.settingsVersion !== 'number' && raw.syncState && typeof raw.syncState === 'object') {
       // Upgrade from 1.2.x: its history lived in data.json and belongs to the folder configured then.
+      // It may have been shared with or copied from another device, so it cannot justify deletions yet.
       this.settings.syncRootId = this.settings.driveFolderId;
+      for (const record of Object.values(this.settings.syncState)) record.legacy = true;
       changed = true;
     } else {
       // No history of this device for this vault (new device, copied vault, or data.json shared with
@@ -157,6 +160,34 @@ export default class E2EGDriveSyncPlugin extends Plugin {
       changed = true;
     }
     if (changed) await this.saveSettings();
+  }
+
+  /**
+   * data.json changed on disk, for example through Obsidian Sync from another device. Take over the shared
+   * settings, keep this device's own history, and do it after a running sync so its saves do not undo it.
+   */
+  async onExternalSettingsChange() {
+    if (this.settingsBroken || this.unloaded) return;
+    if (this.syncEngine?.isSyncing()) {
+      this.externalChangePending = true;
+      return;
+    }
+    let loaded: unknown;
+    try {
+      loaded = await this.loadData();
+    } catch {
+      return;
+    }
+    if (!loaded || typeof loaded !== 'object') return;
+    const fresh = sanitizeSettings(loaded as Record<string, unknown>);
+    fresh.syncState = this.settings.syncState;
+    fresh.syncRootId = this.settings.syncRootId;
+    if (fresh.googleRefreshToken && this.setSecret('refresh', fresh.googleRefreshToken)) fresh.googleRefreshToken = '';
+    // Keep the same object: the engine and the Drive client hold references to it.
+    Object.assign(this.settings, fresh);
+    this.setupAutoSync();
+    this.updateStatusBar();
+    this.refreshSettings();
   }
 
   /**
@@ -191,8 +222,14 @@ export default class E2EGDriveSyncPlugin extends Plugin {
   async saveSettings() {
     if (this.unloaded || this.settingsBroken) return;
     const { syncState, syncRootId, ...shared } = this.settings;
-    await this.saveData(shared);
-    await this.app.vault.adapter.write(this.stateFile, JSON.stringify({ version: 1, syncRootId, syncState }));
+    // The device history first: losing data.json's write is harmless, losing the history only costs a compare.
+    try {
+      await this.app.vault.adapter.write(this.stateFile, JSON.stringify({ version: 1, syncRootId, syncState }));
+    } catch (e) {
+      console.error('Encrypted Google Drive Sync: could not save the sync history', e);
+    }
+    // Shared settings changed elsewhere and not read yet: writing ours now would undo that change.
+    if (!this.externalChangePending) await this.saveData(shared);
     this.syncEngine?.updateSettings(this.settings);
     this.driveClient?.updateSettings(this.settings);
     if (!this.syncEngine?.isSyncing()) this.updateStatusBar();
@@ -379,6 +416,10 @@ export default class E2EGDriveSyncPlugin extends Plugin {
       this.progressNotice?.hide();
       this.progressNotice = null;
       this.refreshSettings();
+      if (this.externalChangePending) {
+        this.externalChangePending = false;
+        await this.onExternalSettingsChange();
+      }
     }
   }
 
@@ -487,6 +528,7 @@ export function sanitizeSettings(raw: Record<string, unknown>): PluginSettings {
           remoteChecksum: record.remoteChecksum,
           localMtime: typeof record.localMtime === 'number' ? record.localMtime : undefined,
           lastSynced: typeof record.lastSynced === 'number' ? record.lastSynced : undefined,
+          legacy: record.legacy === true ? true : undefined,
         };
       }
     }

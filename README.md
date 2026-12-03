@@ -116,7 +116,9 @@ Devices with older versions must not sync the encrypted folder: they cannot read
 - Turn off **Sync deletions** to stop propagating deletions and renames, as in versions before 1.3.0. Extra duplicate copies on Drive are still moved to the Drive trash after their content is kept.
 - A deletion is always recoverable from the Drive trash for 30 days, even if Obsidian is set to delete files permanently on the other devices.
 - Before every upload the plugin checks that the file on Drive has not changed since the scan, so a concurrent edit from another device becomes a conflict copy instead of being overwritten.
-- Each device keeps its own sync history in the plugin folder (`sync-state-<id>.json`), apart from `data.json`. Sharing the plugin settings between devices is therefore safe, and a copied vault starts with an empty history: its first sync only compares files and deletes nothing. A copied or moved vault, or a reinstalled Obsidian, counts as a new device, so connect Google Drive and unlock again there.
+- Each device keeps its own sync history in the plugin folder (`sync-state-<id>.json`), apart from `data.json`, so devices that share the plugin settings (for example through Obsidian Sync) never use each other's history. When Obsidian reports that `data.json` changed on another device, the plugin takes over the new settings. With tools Obsidian does not notice, change settings while the plugin is not running on the other devices.
+- A copied vault starts with an empty history: its first sync only compares files and deletes nothing. A copied or moved vault, or a reinstalled Obsidian, counts as a new device, so connect Google Drive and unlock again there.
+- The history taken over from 1.2.x never causes deletions until a sync has confirmed it.
 - Exclude patterns: `*.ext` matches an extension in any letter case; `folder/` matches a folder of that name at any depth; `a/b/` matches from the vault root; any other text matches paths that contain it. Excluded files are never deleted on either side.
 
 ## Security

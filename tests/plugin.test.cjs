@@ -64,6 +64,28 @@ test('upgrading from 1.2.x keeps the history in a device file, moves the token, 
   assert.equal(again.driveClient, undefined);
 });
 
+test('history adopted from 1.2.x is marked so it cannot delete before a sync confirms it', async () => {
+  const p = await start(fakeDevice(new Map([[DATA, legacy()]])));
+  assert.equal(p.settings.syncState['n.md'].legacy, true);
+});
+
+test('settings changed on another device are taken over without losing this device history', async () => {
+  const shared = new Map([[DATA, legacy()]]);
+  const one = fakeDevice(shared);
+  const p = await start(one);
+  p.settings.syncState['mine.md'] = { driveFileId: 'm', contentHash: 'h', remoteChecksum: 'c' };
+  const data = JSON.parse(shared.get(DATA));
+  data.driveFolderName = 'Renamed elsewhere';
+  data.keyData = { version: 1, changed: true };
+  shared.set(DATA, JSON.stringify(data));
+  p.setupAutoSync = () => {};
+  p.updateStatusBar = () => {};
+  await p.onExternalSettingsChange();
+  assert.equal(p.settings.driveFolderName, 'Renamed elsewhere');
+  assert.equal(p.settings.keyData.changed, true);
+  assert.ok('mine.md' in p.settings.syncState);
+});
+
 test('a fresh install keeps the key backup on', async () => {
   const p = await start(fakeDevice());
   assert.equal(p.settings.keyBackupOnDrive, true);

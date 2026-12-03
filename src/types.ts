@@ -28,6 +28,11 @@ export interface FileSyncRecord {
   remoteChecksum: string;
   localMtime?: number;
   lastSynced?: number;
+  /**
+   * Adopted from 1.2.x, whose history could be shared between devices or copied: it may describe files
+   * this device never had. Such a record never leads to a deletion until a sync confirms it.
+   */
+  legacy?: boolean;
 }
 
 export interface DriveFile {

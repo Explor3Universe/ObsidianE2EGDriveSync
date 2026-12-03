@@ -274,15 +274,22 @@ export class SyncEngine {
    * the backup alone, so they cannot fight over it or put back a copy that opens with an old password.
    */
   private async syncKeyBackup(rootId: string, existing?: DriveFile): Promise<void> {
-    if (!this.settings.keyBackupOnDrive) {
-      if (this.settings.keyBackupTrashPending) {
-        if (existing) await this.drive.trashFile(existing.id);
-        this.settings.keyBackupTrashPending = false;
-        this.unsaved++;
-      }
+    const enabled = this.settings.keyBackupOnDrive;
+    if (!enabled && this.settings.keyBackupTrashPending) {
+      if (existing) await this.drive.trashFile(existing.id);
+      this.settings.keyBackupTrashPending = false;
+      this.unsaved++;
       return;
     }
     if (!this.settings.keyData || !this.settings.keyBackupPending) return;
+    if (!enabled && !existing) {
+      // Nothing to keep up to date here.
+      this.settings.keyBackupPending = false;
+      this.unsaved++;
+      return;
+    }
+    // A backup another device turned on must not keep opening with an old password, so a new password
+    // replaces it even where this device's own setting is off.
     const content = JSON.stringify({
       format: KEY_BACKUP_FORMAT, version: 1, keyId: this.crypto.getKeyId(), keyData: this.settings.keyData,
     }, null, 2);
@@ -433,14 +440,19 @@ export class SyncEngine {
           if (localChanged && remoteChanged) actions.push({ type: 'reconcile', path, file, remote });
           else if (localChanged) actions.push({ type: 'upload', path, file, remote });
           else if (remoteChanged) actions.push({ type: 'download', path, remote });
+          else if (record.legacy) {
+            // Both sides match the record: it describes this device's files after all.
+            delete record.legacy;
+            this.unsaved++;
+          }
         } else if (file) {
-          if (record && deletions && await this.hashFile(file) === record.contentHash) {
+          if (record && !record.legacy && deletions && await this.hashFile(file) === record.contentHash) {
             actions.push({ type: 'delete-local', path, file });
           } else {
             actions.push({ type: 'upload', path, file });
           }
         } else if (remote) {
-          if (record && deletions && remote.id === record.driveFileId &&
+          if (record && !record.legacy && deletions && remote.id === record.driveFileId &&
               !!remote.md5Checksum && remote.md5Checksum === record.remoteChecksum) {
             actions.push({ type: 'delete-remote', path, remote });
           } else {
@@ -606,6 +618,11 @@ export class SyncEngine {
 
   /** An extra Drive copy of a path, usually from two devices creating the same file at once. */
   private async resolveDuplicate(path: string, extra: DriveFile, primary: DriveFile, known: string[]): Promise<void> {
+    if (this.settings.syncState[path]?.driveFileId === extra.id) {
+      // This device has not switched to the kept copy yet (its download failed): its own version may
+      // exist only in this extra, so leave it for the next sync.
+      return;
+    }
     if (!this.trashedThisRun.has(primary.id)) {
       const survivor = await this.drive.getFile(primary.id);
       if (!survivor || survivor.trashed) {
